@@ -1,0 +1,7 @@
+**
+!docker/
+!docker/Dockerfile
+!docker/entrypoint.sh
+!patchman-src/
+!patchman-src/**
+patchman-src/.git

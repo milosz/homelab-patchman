@@ -1,0 +1,274 @@
+x-local-logging: &local-logging
+  driver: local
+
+x-patchman-image: &patchman-image
+  logging: *local-logging
+  image: patchman:${PATCHMAN_VERSION:?PATCHMAN_VERSION is not set in .env}
+  pull_policy: never
+
+x-database-environment: &database-environment
+  POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
+  POSTGRES_APP_USER: ${POSTGRES_APP_USER:?POSTGRES_APP_USER is required}
+  POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD is required}
+
+x-patchman-environment: &patchman-environment
+  <<: *database-environment
+  POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+  POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+  SECRET_KEY: ${SECRET_KEY:?SECRET_KEY is required}
+  ADMIN_USER: ${ADMIN_USER:-admin}
+  ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@example.com}
+  RUN_GUNICORN: ${RUN_GUNICORN:-true}
+  CELERY_BROKER_URL:
+  PATCHMAN_HTTP_PORT: ${PATCHMAN_HTTP_PORT:-8080}
+  PATCHMAN_DEBUG:
+  PATCHMAN_TIME_ZONE:
+  PATCHMAN_LANGUAGE_CODE:
+  PATCHMAN_ALLOWED_HOSTS:
+  PATCHMAN_CSRF_TRUSTED_ORIGINS:
+  PATCHMAN_MAX_MIRRORS:
+  PATCHMAN_MAX_MIRROR_FAILURES:
+  PATCHMAN_DAYS_WITHOUT_REPORT:
+  PATCHMAN_ERRATA_OS_UPDATES:
+  PATCHMAN_ALMA_RELEASES:
+  PATCHMAN_DEBIAN_CODENAMES:
+  PATCHMAN_UBUNTU_CODENAMES:
+  PATCHMAN_CACHE_URL:
+  PATCHMAN_CACHE_MIDDLEWARE_SECONDS:
+
+x-patchman-settings-bind: &patchman-settings-bind
+  type: bind
+  source: ./config/local_settings.py
+  target: /venv/etc/patchman/local_settings.py
+  read_only: true
+  bind:
+    create_host_path: false
+
+services:
+  patchman-init:
+    <<: *patchman-image
+    user: "0:0"
+    networks: [backend]
+    cpus: 1.0
+    mem_limit: ${PATCHMAN_INIT_MEM_LIMIT:-768m}
+    command: ["init"]
+    restart: "no"
+    environment: *patchman-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - patchman_web_data:/var/lib/patchman
+      - patchman_static:/srv/patchman/run/static
+      - *patchman-settings-bind
+
+  patchman-web:
+    <<: *patchman-image
+    scale: ${PATCHMAN_WEB_REPLICAS:-1}
+    networks: [upstream, backend]
+    cpus: ${PATCHMAN_WEB_CPUS:-1.5}
+    mem_limit: ${PATCHMAN_WEB_MEM_LIMIT:-768m}
+    command: ["web"]
+    depends_on:
+      patchman-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+    restart: unless-stopped
+    environment:
+      <<: *patchman-environment
+      GUNICORN_WORKERS: ${GUNICORN_WORKERS:-3}
+      GUNICORN_TIMEOUT: ${GUNICORN_TIMEOUT:-120}
+      GUNICORN_ACCESS_LOG: ${GUNICORN_ACCESS_LOG:--}
+      GUNICORN_ERROR_LOG: ${GUNICORN_ERROR_LOG:--}
+    volumes:
+      - patchman_web_data:/var/lib/patchman
+      - patchman_static:/srv/patchman/run/static:ro
+      - *patchman-settings-bind
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8000/"]
+      start_period: 60s
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  patchman-admin:
+    <<: *patchman-image
+    networks: [backend]
+    cpus: 0.5
+    mem_limit: 512m
+    profiles: ["admin"]
+    command: ["true"]
+    environment:
+      <<: *patchman-environment
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    volumes:
+      - *patchman-settings-bind
+
+  patchman-proxy:
+    image: docker.angie.software/angie:1.12.6-alpine@sha256:1fc091e8528dd5a9fdbc7ab3a39ed875bb135acc335654734992632e687a5dbd
+    logging: *local-logging
+    networks: [frontend, upstream]
+    cpus: 0.5
+    mem_limit: 128m
+    restart: unless-stopped
+    depends_on:
+      patchman-web:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${PATCHMAN_HTTP_PORT:-8080}:80"
+      - "127.0.0.1:${PATCHMAN_ADMIN_PORT:-8081}:8081"
+      - "127.0.0.1:${PATCHMAN_FLOWER_PORT:-8555}:5555"
+    volumes:
+      - ./config/angie.conf:/etc/angie/http.d/default.conf:ro
+    secrets:
+      - monitoring-htpasswd
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  patchman-worker:
+    <<: *patchman-image
+    scale: ${PATCHMAN_WORKER_REPLICAS:-1}
+    networks: [backend, egress]
+    cpus: ${PATCHMAN_WORKER_CPUS:-2.0}
+    mem_limit: ${PATCHMAN_WORKER_MEM_LIMIT:-1g}
+    init: true
+    command: ["worker"]
+    depends_on:
+      patchman-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+    restart: unless-stopped
+    environment:
+      <<: *patchman-environment
+      CELERY_LOG_LEVEL: ${CELERY_LOG_LEVEL:-info}
+      CELERY_CONCURRENCY: ${CELERY_CONCURRENCY:-2}
+    volumes:
+      - *patchman-settings-bind
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - celery -A patchman inspect --destination "celery@$$HOSTNAME" --timeout 5 ping | grep -q pong
+      interval: 30s
+      timeout: 10s
+      retries: 6
+      start_period: 30s
+
+  patchman-beat:
+    <<: *patchman-image
+    networks: [backend]
+    cpus: 0.5
+    mem_limit: 256m
+    command: ["beat"]
+    depends_on:
+      patchman-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+    restart: unless-stopped
+    environment:
+      <<: *patchman-environment
+      CELERY_LOG_LEVEL: ${CELERY_LOG_LEVEL:-info}
+      CELERY_BEAT_PIDFILE: ${CELERY_BEAT_PIDFILE:-/tmp/celerybeat.pid}
+      CELERY_BEAT_SCHEDULE_FILE: ${CELERY_BEAT_SCHEDULE_FILE:-/tmp/celerybeat-schedule}
+    volumes:
+      - *patchman-settings-bind
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - test -s "$$CELERY_BEAT_PIDFILE" && kill -0 "$$(cat "$$CELERY_BEAT_PIDFILE")"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  patchman-flower:
+    image: mher/flower:2.2.0@sha256:1424cf19a9183b505123411b3ecccf74c0a625d15b216f568f4d111b2817c349
+    logging: *local-logging
+    networks: [upstream, backend]
+    cpus: 0.5
+    mem_limit: ${FLOWER_MEM_LIMIT:-384m}
+    command: ["celery", "flower", "--address=0.0.0.0", "--port=5555"]
+    depends_on:
+      valkey:
+        condition: service_healthy
+    restart: unless-stopped
+    environment:
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://valkey:6379/1}
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "from urllib.request import urlopen; urlopen('http://127.0.0.1:5555/', timeout=4).close()"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  postgres:
+    image: postgres:19.0-bookworm@sha256:f8b826440669ad283328d2ac8326682539eddd91867904ad5abf4ec19269d241
+    logging: *local-logging
+    networks: [backend]
+    cpus: ${POSTGRES_CPUS:-1.0}
+    mem_limit: ${POSTGRES_MEM_LIMIT:-768m}
+    restart: unless-stopped
+    environment:
+      <<: *database-environment
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?POSTGRES_ADMIN_PASSWORD is required}
+    volumes:
+      - postgres19_data:/var/lib/postgresql
+      - ./config/postgres-init.sql:/docker-entrypoint-initdb.d/10-patchman.sql:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - PGPASSWORD="$$POSTGRES_APP_PASSWORD" psql --no-password --host=127.0.0.1 --username="$$POSTGRES_APP_USER" --dbname="$$POSTGRES_DB" --command='SELECT 1' >/dev/null
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  valkey:
+    image: valkey/valkey:8-alpine@sha256:9971099af41c36e887aabdfe22b80c0fe45df949163dfc9cb434febc57cfc3fc
+    logging: *local-logging
+    networks: [backend]
+    cpus: 0.5
+    mem_limit: ${VALKEY_MEM_LIMIT:-512m}
+    command: valkey-server --appendonly yes
+    restart: unless-stopped
+    volumes:
+      - valkey_data:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+secrets:
+  monitoring-htpasswd:
+    environment: PROXY_ADMIN_HTPASSWD
+
+networks:
+  frontend: {}
+  upstream:
+    internal: true
+  backend:
+    internal: true
+  egress: {}
+
+volumes:
+  patchman_web_data:
+  patchman_static:
+  postgres19_data:
+  valkey_data:
