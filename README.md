@@ -1,4 +1,4 @@
-# patchman-docker
+# homelab-docker
 
 Unofficial Docker Compose deployment for [Patchman](https://github.com/furlongm/patchman), a Linux patch status monitor.
 
