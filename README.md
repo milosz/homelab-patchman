@@ -87,4 +87,4 @@ After `make down`, run `make test` on a Linux host, requires `flock` utility. It
 
 ## License
 
-The deployment files are licensed under GPL-3.0-only. See [LICENSE](LICENSE). Patchman is distributed under [GPLv3](https://github.com/furlongm/patchman#GPL-3.0-1-ov-file).
+The deployment files are licensed under GPL-3.0-only. See [LICENSE](LICENSE). Patchman is distributed under [GPL-3.0-only](https://github.com/furlongm/patchman/blob/v4.0.24/COPYING).
